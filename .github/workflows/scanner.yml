@@ -1,0 +1,50 @@
+name: Doji Sweep Scanner
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 */6 * * *"   # страховка: если цепочка перезапусков оборвётся
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: doji-scanner
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Run bot (~5.5 hours)
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RUN_SECONDS: "20100"
+          GIT_PUSH: "1"
+        run: python bot.py
+
+      - name: Save state
+        if: always()
+        run: |
+          git config user.name "doji-bot"
+          git config user.email "doji-bot@users.noreply.github.com"
+          git add state.json || true
+          git diff --cached --quiet || (git commit -m "state [skip ci]" && git pull --rebase --autostash -q && git push)
+
+      - name: Restart chain
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run scanner.yml
