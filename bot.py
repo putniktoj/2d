@@ -1344,7 +1344,10 @@ def tg_loop(stop):
                               json={"offset": off, "timeout": 8, "allowed_updates": ["message", "callback_query"]},
                               timeout=25).json()
             if not r.get("ok"):
-                time.sleep(3)
+                log("getUpdates ошибка:", r.get("error_code"), r.get("description"))
+                if r.get("error_code") == 409:
+                    log("!!! Этот токен уже читает другой бот/workflow. Нужен отдельный токен от @BotFather.")
+                time.sleep(5)
                 continue
             for u in r.get("result", []):
                 with LOCK:
