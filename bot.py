@@ -18,6 +18,7 @@ import math
 import bisect
 import threading
 import traceback
+import subprocess
 import datetime as dt
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -33,10 +34,10 @@ except Exception:  # pragma: no cover
     LOCAL_TZ = dt.timezone(dt.timedelta(hours=5))
 
 # ───────────────────────────── конфиг ─────────────────────────────
-TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
-OWNER = str(os.environ.get("TELEGRAM_CHAT_ID", "")).strip()
+TOKEN = os.environ.get("TELEGRAM_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN", "")
+OWNER = str(os.environ.get("CHAT_ID") or os.environ.get("TELEGRAM_CHAT_ID", "")).strip()
 STATE_FILE = os.environ.get("STATE_FILE", "state.json")
-RUN_SECONDS = int(os.environ.get("RUN_SECONDS", "275"))
+RUN_SECONDS = int(float(os.environ.get("RUN_MINUTES", "0")) * 60) or int(os.environ.get("RUN_SECONDS", "275"))
 
 HOSTS = [
     "https://data-api.binance.vision",
@@ -1358,6 +1359,25 @@ def tg_loop(stop):
 
 
 # ───────────────────────────── main ─────────────────────────────
+def commit_state():
+    """Коммит state.json в репозиторий (только на GitHub Actions), чтобы статистика не терялась."""
+    if not os.environ.get("GITHUB_ACTIONS"):
+        return
+    try:
+        run = lambda *a: subprocess.run(a, capture_output=True, text=True)
+        run("git", "add", STATE_FILE)
+        if run("git", "diff", "--cached", "--quiet").returncode == 0:
+            return
+        run("git", "commit", "-m", "state")
+        for _ in range(3):
+            run("git", "pull", "--rebase", "-q")
+            if run("git", "push", "-q").returncode == 0:
+                return
+            time.sleep(3)
+    except Exception as e:
+        log("commit err", e)
+
+
 def main():
     global STATE
     if not TOKEN:
@@ -1372,12 +1392,16 @@ def main():
     th = threading.Thread(target=tg_loop, args=(stop,), daemon=True)
     th.start()
     t0 = time.time()
+    last_commit = t0
     while True:
         try:
             cycle()
         except Exception:
             traceback.print_exc()
         save_state()
+        if time.time() - last_commit > 600:
+            commit_state()
+            last_commit = time.time()
         nxt = (int(time.time()) // 60 + 1) * 60 + 3
         if nxt > t0 + RUN_SECONDS:
             break
@@ -1387,6 +1411,7 @@ def main():
     for b in BT_THREADS:
         b.join(timeout=420)
     save_state()
+    commit_state()
     log("конец прогона")
 
 
