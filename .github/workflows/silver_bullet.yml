@@ -1,47 +1,40 @@
-name: Silver Bullet Screener
+name: Silver Bullet Bot
 
 on:
-  schedule:
-    - cron: "*/5 * * * *"
   workflow_dispatch:
+  schedule:
+    - cron: "23 */6 * * *"   # страховка, если цепочка перезапуска оборвётся
 
 concurrency:
-  group: silver-bullet
+  group: silver-bullet-bot
   cancel-in-progress: false
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
           cache: pip
-
       - run: pip install -r requirements.txt
-
+      - run: |
+          git config user.name "bot"
+          git config user.email "bot@users.noreply.github.com"
       - name: Run bot
         env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          RUN_SECONDS: "275"
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          RUN_MINUTES: "340"
         run: python bot.py
-
-      - name: Save state
-        if: always()
-        run: |
-          git config user.name "sb-bot"
-          git config user.email "sb-bot@users.noreply.github.com"
-          git add state.json || true
-          if git diff --cached --quiet; then
-            echo "no changes"
-          else
-            git commit -m "state"
-            for i in 1 2 3; do git pull --rebase -q && git push && break || sleep 3; done
-          fi
+      - name: Restart itself
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run bot.yml --ref ${{ github.ref_name }}
