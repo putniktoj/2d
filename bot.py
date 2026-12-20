@@ -93,7 +93,7 @@ OPTIONS = {
     "sl_mode": ["short", "sweep"],
     "swing": [2, 3, 5],
     "bt_days": [3, 7, 14],
-    "bt_coins": [10, 20, 40],
+    "bt_coins": [20, 40, 60, 100, 150],
 }
 TOGGLES = ["enabled", "use_ref", "windows_on", "win_london", "win_ny_am", "win_ny_pm"]
 
@@ -1014,7 +1014,7 @@ def run_backtest(P, days, coins):
             return []
 
     trades = []
-    with ThreadPoolExecutor(6) as ex:
+    with ThreadPoolExecutor(8) as ex:
         for r in ex.map(work, jobs):
             trades += r
     return trades, syms
