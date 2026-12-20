@@ -19,9 +19,11 @@ import bisect
 import threading
 import traceback
 import subprocess
+import multiprocessing
+from array import array
 import datetime as dt
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, as_completed
 
 import requests
 
@@ -118,6 +120,7 @@ SCANNED = {}
 UNI = {"ts": 0, "list": []}
 _host_idx = 0
 _used_weight = 0
+REQ_COUNT = [0]
 _tls = threading.local()
 BT_THREADS = []
 BT_RUNNING = threading.Event()
@@ -188,20 +191,44 @@ def _session():
     return s
 
 
+class RateLimiter:
+    """Ограничитель частоты запросов (запросов в секунду) для тяжёлых операций вроде бэктеста."""
+
+    def __init__(self, rate):
+        self.iv = 1.0 / rate
+        self.next = time.time()
+        self.lock = threading.Lock()
+
+    def wait(self):
+        with self.lock:
+            now = time.time()
+            t = max(now, self.next)
+            self.next = t + self.iv
+        if t > now:
+            time.sleep(t - now)
+
+
+BT_LIMITER = RateLimiter(40)
+
+
 def bget(path, params=None):
     """GET к публичному API Binance с ротацией хостов и ретраями."""
     global _host_idx, _used_weight
     last = None
     for attempt in range(len(HOSTS) * 2):
         host = HOSTS[_host_idx % len(HOSTS)]
+        lim = getattr(_tls, "limiter", None)
+        if lim:
+            lim.wait()
         try:
             r = _session().get(host + path, params=params, timeout=15)
             w = r.headers.get("x-mbx-used-weight-1m")
             if w and w.isdigit():
                 _used_weight = int(w)
             if r.status_code == 200:
-                if _used_weight > 4800:
-                    time.sleep(6)
+                REQ_COUNT[0] += 1
+                if _used_weight > 5200:
+                    time.sleep(5)
                 return r.json()
             if r.status_code in (418, 429):
                 time.sleep(min(30, 4 * (attempt + 1)))
@@ -1017,11 +1044,51 @@ def cycle():
 
 
 # ───────────────────────────── бэктест ─────────────────────────────
-def backtest_symbol(sym, tf, P, since_ms, now, refcache):
+BT_DATA = {}      # (symbol, tf) -> компактные массивы истории; повторные бэктесты не качают заново
+BT_CTX = {}       # контекст для процессов-вычислителей (наследуется через fork)
+
+
+def _bt_append(D, rows, tfms, now):
+    for r in rows:
+        if r[0] + tfms > now:
+            continue
+        if len(D["t"]) and r[0] <= D["t"][-1]:
+            continue
+        D["t"].append(r[0])
+        D["o"].append(r[1])
+        D["h"].append(r[2])
+        D["l"].append(r[3])
+        D["c"].append(r[4])
+
+
+def bt_load(sym, tf, since_ms, now):
+    """История для бэктеста с кэшем в памяти и ограничением частоты запросов."""
     tfms = TF_MIN[tf] * 60000
-    rows = fetch_range(sym, tf, since_ms - 30 * 3600000)
-    S = new_series(0)
-    add_rows(S, rows, tfms, now)
+    need = since_ms - 30 * 3600000
+    D = BT_DATA.get((sym, tf))
+    _tls.limiter = BT_LIMITER
+    try:
+        if D is None or need < D["start"] - tfms or not len(D["t"]):
+            D = {"start": need, "t": array("q"), "o": array("d"), "h": array("d"), "l": array("d"), "c": array("d")}
+            _bt_append(D, fetch_range(sym, tf, need), tfms, now)
+        else:
+            nxt = D["t"][-1] + tfms
+            if nxt + tfms <= now:
+                _bt_append(D, fetch_range(sym, tf, nxt), tfms, now)
+    finally:
+        _tls.limiter = None
+    BT_DATA[(sym, tf)] = D
+    return D
+
+
+def D_to_S(D):
+    return {"t": D["t"].tolist(), "o": D["o"].tolist(), "h": D["h"].tolist(), "l": D["l"].tolist(),
+            "c": D["c"].tolist(), "start": D["start"]}
+
+
+def backtest_series(sym, tf, S, P, since_ms, refcache):
+    """Чистое вычисление: сделки бэктеста по готовой серии свечей (можно запускать в отдельном процессе)."""
+    tfms = TF_MIN[tf] * 60000
     n = len(S["t"])
     if n < 100:
         return []
@@ -1031,9 +1098,15 @@ def backtest_symbol(sym, tf, P, since_ms, now, refcache):
     for d in dirs:
         V = build_view(S, tf, d, P["level_mode"])
         R = refcache.get((ref_for(sym, P), tf, d)) if P["use_ref"] else None
+        pm, pc, lo = V["pmin"], V["pcnt"], V["l"]
+        lnl, last = [-10 ** 9] * n, -10 ** 9
+        for k in range(n):                 # последний бар, обновивший low дня: быстрый отсев без свипа
+            if pc[k] >= MIN_PRIOR and lo[k] < pm[k]:
+                last = k
+            lnl[k] = last
         busy_until = -1
         for t in range(t0, n - 1):
-            if t <= busy_until:
+            if t <= busy_until or lnl[t] < t - SWEEP_BARS:
                 continue
             sig = detect(V, R, t, P, TICKS.get(sym))
             if not sig or not in_windows(S["t"][t], P):
@@ -1060,6 +1133,18 @@ def backtest_symbol(sym, tf, P, since_ms, now, refcache):
     return out
 
 
+def backtest_symbol(sym, tf, P, since_ms, now, refcache):
+    return backtest_series(sym, tf, D_to_S(bt_load(sym, tf, since_ms, now)), P, since_ms, refcache)
+
+
+def _bt_compute(sym, tf, D):
+    try:
+        return backtest_series(sym, tf, D_to_S(D), BT_CTX["P"], BT_CTX["since"], BT_CTX["ref"])
+    except Exception as e:
+        log("bt compute err", sym, tf, e)
+        return []
+
+
 def run_backtest(P, days, coins, deadline=None):
     now = now_ms()
     since = now - days * 86400000
@@ -1070,33 +1155,51 @@ def run_backtest(P, days, coins, deadline=None):
         dirs = ["long", "short"] if P["direction"] == "both" else [P["direction"]]
         for rs in ("BTCUSDT", "ETHUSDT"):
             for tf in P["tfs"]:
-                tfms = TF_MIN[tf] * 60000
-                S = new_series(0)
-                add_rows(S, fetch_range(rs, tf, since - 30 * 3600000), tfms, now)
+                S = D_to_S(bt_load(rs, tf, since, now))
                 for d in dirs:
                     refcache[(rs, tf, d)] = build_view(S, tf, d, P["level_mode"])
     jobs = [(s, tf) for s in syms for tf in P["tfs"]]
-
+    BT_CTX.clear()
+    BT_CTX.update(P=P, since=since, ref=refcache)
+    pool = None
+    try:                                   # вычисления в нескольких процессах (по числу ядер)
+        pool = ProcessPoolExecutor(max_workers=max(1, min(os.cpu_count() or 1, 8)),
+                                   mp_context=multiprocessing.get_context("fork"))
+    except Exception as e:
+        log("нет пула процессов, считаю в потоках:", e)
     skipped = []
 
-    def work(job):
+    def fetch(job):
         if deadline and time.time() > deadline:
-            skipped.append(job)
-            return []
+            return job, None
         try:
-            return backtest_symbol(job[0], job[1], P, since, now, refcache)
+            return job, bt_load(job[0], job[1], since, now)
         except Exception as e:
-            log("bt err", job, e)
-            return []
+            log("bt fetch err", job, e)
+            return job, None
 
-    trades = []
-    with ThreadPoolExecutor(8) as ex:
-        for r in ex.map(work, jobs):
-            trades += r
+    trades, futs = [], []
+    with ThreadPoolExecutor(24) as ex:
+        for fu in as_completed([ex.submit(fetch, j) for j in jobs]):
+            job, D = fu.result()
+            if D is None:
+                skipped.append(job)
+                continue
+            if pool:
+                futs.append(pool.submit(_bt_compute, job[0], job[1], D))
+            else:
+                trades += _bt_compute(job[0], job[1], D)
+    for f in futs:
+        try:
+            trades += f.result()
+        except Exception as e:
+            log("bt worker err", e)
+    if pool:
+        pool.shutdown()
     return trades, syms, len(skipped), len(jobs)
 
 
-def backtest_report(trades, P, days, coins, skipped=0, total=0):
+def backtest_report(trades, P, days, coins, skipped=0, total=0, info=""):
     head = (f"🧪 <b>Бэктест MGD Silver Bullet</b>\n{days} дн. · топ-{coins} монет · TF {', '.join(P['tfs'])} · "
             f"RR 1:{P['rr']:g} · фильтр качества: {lbl('quality', P['quality'])} · комиссия {FEE_PCT * 2:.2f}% круг\n")
     if not trades:
@@ -1129,6 +1232,8 @@ def backtest_report(trades, P, days, coins, skipped=0, total=0):
         lines.append("📉 " + ", ".join(f"{k[:-4]} {v:+.1f}R" for k, v in rank[-3:]))
     if skipped:
         lines.append(f"⚠️ Не хватило времени: обработано {total - skipped} из {total} (монета×TF). Уменьшите период или число монет.")
+    if info:
+        lines.append(info)
     lines.append("\n<i>Исторический результат не гарантирует будущий. SL проверяется раньше TP внутри свечи (консервативно).</i>")
     return "\n".join(lines)
 
@@ -1144,7 +1249,8 @@ def bt_estimate(P, days, coins):
         bars += days * 1440 / TF_MIN[tf]
     req *= coins
     work = bars * coins * (2 if P["direction"] == "both" else 1)
-    secs = max(req / 6, work / 100000)     # сеть ~6 запросов/с, расчёт ~100 тыс. баров/с
+    cores = max(1, min(os.cpu_count() or 1, 8))
+    secs = max(req / 40, work / (400000 * cores)) + 15   # сеть ~40 запросов/с, расчёт ~400 тыс. баров/с на ядро
     return req, max(1, round(secs / 60))
 
 
@@ -1154,8 +1260,13 @@ def backtest_thread(chat, P, days, coins):
         req, mins = bt_estimate(P, days, coins)
         send(f"⏳ Бэктест запущен ({days} дн., топ-{coins}). Около {req} запросов, примерно {mins} мин…", chat=chat)
         deadline = min(time.time() + 3000, RUN_DEADLINE)
+        t_start, req0 = time.time(), REQ_COUNT[0]
         trades, _, skipped, total = run_backtest(P, days, coins, deadline)
-        send(backtest_report(trades, P, days, coins, skipped, total), KB([[("⬅️ Меню", "main")]]), chat)
+        el = time.time() - t_start
+        nreq = REQ_COUNT[0] - req0
+        info = (f"⏱ Занял {el / 60:.1f} мин · запросов к Binance: {nreq}"
+                + (f" ({nreq / el:.1f}/с)" if el > 0 else "") + f" · ядер: {os.cpu_count()}")
+        send(backtest_report(trades, P, days, coins, skipped, total, info), KB([[("⬅️ Меню", "main")]]), chat)
         if len(trades) >= 3:
             png = make_equity_chart(trades, f"Бэктест: кривая капитала в R ({days} дн.)")
             data = {"chat_id": chat, "caption": "Кривая капитала (R)"}
@@ -1339,7 +1450,8 @@ def page_backtest():
            f"фильтр качества: {lbl('quality', P['quality'])}).\n"
            f"Сделки считаются без пересечений по одной монете, с комиссией {FEE_PCT * 2:.2f}% за круг.\n"
            f"Оценка: ~{bt_estimate(P, P['bt_days'], P['bt_coins'])[0]} запросов, "
-           f"~{bt_estimate(P, P['bt_days'], P['bt_coins'])[1]} мин. История берётся с запасом до листинга монеты.")
+           f"~{bt_estimate(P, P['bt_days'], P['bt_coins'])[1]} мин (1m — самая тяжёлая часть). "
+           f"Скачанная история хранится в памяти, повторные запуски идут быстрее.")
     kb = KB([[(f"📅 Период: {lbl('bt_days', P['bt_days'])}", "pk:bt_days")],
              [(f"🪙 Монет: {P['bt_coins']}", "pk:bt_coins")],
              [("▶️ Запустить бэктест", "bgo")], [("⬅️ Меню", "main")]])
