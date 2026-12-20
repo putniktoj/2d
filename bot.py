@@ -57,6 +57,15 @@ MSS_BARS = 20             # MSS должен случиться не позже 
 FVG_AGE = 12              # ретест FVG не позже N баров после его формирования
 PIVOT_LOOK = 40           # как далеко назад искать структурный high
 
+# фильтр качества: (макс. % пустых свечей, мин. медианный размер свечи в тиках,
+#                   мин. размер стопа в тиках, макс. медианная доля теней, мин. объём 24ч в $)
+QUALITY = {
+    "off": None,
+    "soft": (10.0, 3, 8, 0.85, 1_000_000),
+    "mid": (5.0, 5, 12, 0.80, 3_000_000),
+    "strict": (2.0, 8, 20, 0.75, 10_000_000),
+}
+
 DEFAULTS = {
     "enabled": True,
     "direction": "both",      # long / short / both
@@ -74,6 +83,7 @@ DEFAULTS = {
     "entry_mode": "top",      # top = край FVG, mid = 50% FVG
     "sl_mode": "short",       # short = последний short-term low, sweep = low свипа
     "swing": 3,
+    "quality": "mid",         # фильтр качества монет: off / soft / mid / strict
     "min_fvg_pct": 0.02,
     "min_risk_pct": 0.10,
     "max_risk_pct": 3.0,
@@ -84,6 +94,7 @@ DEFAULTS = {
 
 OPTIONS = {
     "direction": ["both", "long", "short"],
+    "quality": ["off", "soft", "mid", "strict"],
     "rr": [1.0, 1.5, 2.0, 3.0],
     "top_n": [30, 60, 100, 150],
     "level_mode": ["day", "24h"],
@@ -272,28 +283,51 @@ def load_series(sym, tf, mode, now):
     return S
 
 
-def get_universe(top_n):
-    if UNI["list"] and time.time() - UNI["ts"] < 1800 and len(UNI["list"]) >= top_n:
-        return UNI["list"][:top_n]
-    data = bget("/api/v3/ticker/24hr")
-    rows = []
-    for d in data:
-        s = d.get("symbol", "")
-        if not s.endswith("USDT"):
-            continue
-        base = s[:-4]
-        if base in STABLES or base.endswith(("DOWN", "BULL", "BEAR")):
-            continue
-        try:
-            qv = float(d["quoteVolume"])
-        except Exception:
-            continue
-        if qv > 0:
-            rows.append((qv, s))
-    rows.sort(reverse=True)
-    UNI["list"] = [s for _, s in rows[:400]]
-    UNI["ts"] = time.time()
-    return UNI["list"][:top_n]
+def min_volume(P):
+    lv = QUALITY.get(P.get("quality", "off"))
+    return lv[4] if lv else 0
+
+
+def get_universe(top_n, min_vol=0):
+    if not UNI.get("rows") or time.time() - UNI["ts"] > 1800:
+        data = bget("/api/v3/ticker/24hr")
+        rows = []
+        for d in data:
+            sym = d.get("symbol", "")
+            if not sym.endswith("USDT"):
+                continue
+            base = sym[:-4]
+            if base in STABLES or base.endswith(("DOWN", "BULL", "BEAR")):
+                continue
+            try:
+                qv = float(d["quoteVolume"])
+            except Exception:
+                continue
+            if qv > 0:
+                rows.append((qv, sym))
+        rows.sort(reverse=True)
+        UNI["rows"] = rows[:500]
+        UNI["ts"] = time.time()
+    return [sym for qv, sym in UNI["rows"] if qv >= min_vol][:top_n]
+
+
+TICKS = {}
+_ticks_ts = [0.0]
+
+
+def load_ticks():
+    """Шаг цены (tickSize) каждой пары из exchangeInfo — нужен для фильтра качества."""
+    if TICKS and time.time() - _ticks_ts[0] < 21600:
+        return
+    try:
+        data = bget("/api/v3/exchangeInfo")
+        for sy in data["symbols"]:
+            for f in sy.get("filters", []):
+                if f.get("filterType") == "PRICE_FILTER":
+                    TICKS[sy["symbol"]] = float(f["tickSize"])
+        _ticks_ts[0] = time.time()
+    except Exception as e:
+        log("ticks err", e)
 
 
 def get_prices(symbols):
@@ -397,7 +431,40 @@ def ref_bos(R, j0, j1, sw):
     return False
 
 
-def detect(V, R, t, P):
+def infer_tick(V, a, t):
+    vals = sorted(set(V["o"][a:t + 1] + V["h"][a:t + 1] + V["l"][a:t + 1] + V["c"][a:t + 1]))
+    diffs = [y - x for x, y in zip(vals, vals[1:]) if y - x > 0]
+    return min(diffs) if diffs else None
+
+
+def quality_ok(V, t, tick, E, sl, P):
+    """Отсев «плохих» монет: пустые свечи, слишком грубый график, стоп на уровне шума, рваные тени."""
+    lv = QUALITY.get(P.get("quality", "off"))
+    if not lv:
+        return True
+    flat_max, med_min, stop_min, wick_max, _ = lv
+    a = max(0, t - 199)
+    n = t - a + 1
+    if n < 60:
+        return True
+    h, l, o, c = V["h"], V["l"], V["o"], V["c"]
+    if not tick:
+        tick = infer_tick(V, a, t)
+    if not tick:
+        return False
+    flat = sum(1 for k in range(a, t + 1) if h[k] <= l[k])
+    if flat / n * 100 > flat_max:
+        return False
+    rngs = sorted(h[k] - l[k] for k in range(a, t + 1) if h[k] > l[k])
+    if not rngs or rngs[len(rngs) // 2] / tick < med_min:
+        return False
+    if (E - sl) / tick < stop_min:
+        return False
+    ws = sorted((h[k] - l[k] - abs(c[k] - o[k])) / (h[k] - l[k]) for k in range(a, t + 1) if h[k] > l[k])
+    return ws[len(ws) // 2] <= wick_max
+
+
+def detect(V, R, t, P, tick=None):
     """Ищет сетап Silver Bullet на закрытом баре t. Возвращает dict сигнала или None."""
     if t < 30:
         return None
@@ -501,6 +568,8 @@ def detect(V, R, t, P):
         return None
     tp = E + P["rr"] * (E - sl)
     if l[t] <= sl or h[t] >= tp:
+        return None
+    if not quality_ok(V, t, tick, E, sl, P):
         return None
 
     def zone(x, y):
@@ -792,7 +861,7 @@ def scan_symbol(sym, tf, P, now, refviews):
         V = build_view(S, tf, d, P["level_mode"])
         R = refviews.get((ref_for(sym, P), tf, d)) if P["use_ref"] else None
         for t in range(max(60, n - catchup_bars(tf)), n):
-            sig = detect(V, R, t, P)
+            sig = detect(V, R, t, P, TICKS.get(sym))
             if sig and in_windows(S["t"][t], P):
                 sig.update(sym=sym, tf=tf, t_open=S["t"][t], t_close=S["t"][t] + TF_MIN[tf] * 60000,
                            key=f"{sym}|{tf}|{d}|{S['t'][sig['s']]}|{S['t'][sig['c2']]}")
@@ -925,7 +994,8 @@ def cycle():
     update_open_trades(now)
     if not P["enabled"]:
         return
-    syms = get_universe(P["top_n"])
+    load_ticks()
+    syms = get_universe(P["top_n"], min_volume(P))
     refviews = build_refviews(P, now)
     jobs = [(s, tf) for s in syms for tf in P["tfs"]]
 
@@ -965,7 +1035,7 @@ def backtest_symbol(sym, tf, P, since_ms, now, refcache):
         for t in range(t0, n - 1):
             if t <= busy_until:
                 continue
-            sig = detect(V, R, t, P)
+            sig = detect(V, R, t, P, TICKS.get(sym))
             if not sig or not in_windows(S["t"][t], P):
                 continue
             tr = {"sym": sym, "dir": d, "tf": tf, "entry": sig["entry"], "sl": sig["sl"], "sl0": sig["sl"],
@@ -993,7 +1063,8 @@ def backtest_symbol(sym, tf, P, since_ms, now, refcache):
 def run_backtest(P, days, coins):
     now = now_ms()
     since = now - days * 86400000
-    syms = get_universe(coins)
+    load_ticks()
+    syms = get_universe(coins, min_volume(P))
     refcache = {}
     if P["use_ref"]:
         dirs = ["long", "short"] if P["direction"] == "both" else [P["direction"]]
@@ -1022,7 +1093,7 @@ def run_backtest(P, days, coins):
 
 def backtest_report(trades, P, days, coins):
     head = (f"🧪 <b>Бэктест MGD Silver Bullet</b>\n{days} дн. · топ-{coins} монет · TF {', '.join(P['tfs'])} · "
-            f"RR 1:{P['rr']:g} · комиссия {FEE_PCT * 2:.2f}% круг\n")
+            f"RR 1:{P['rr']:g} · фильтр качества: {lbl('quality', P['quality'])} · комиссия {FEE_PCT * 2:.2f}% круг\n")
     if not trades:
         return head + "\nСделок не найдено (попробуйте увеличить период/число монет или ослабить фильтры)."
     st = calc_stats(trades)
@@ -1075,6 +1146,7 @@ def backtest_thread(chat, P, days, coins):
 
 # ───────────────────────────── меню ─────────────────────────────
 LABELS = {
+    "quality": {"off": "выкл", "soft": "мягкий", "mid": "средний", "strict": "строгий"},
     "direction": {"both": "LONG + SHORT", "long": "Только LONG", "short": "Только SHORT"},
     "level_mode": {"day": "Low дня (UTC)", "24h": "Скользящие 24ч"},
     "entry_mode": {"top": "Край FVG", "mid": "50% FVG"},
@@ -1199,11 +1271,14 @@ def tog_btn(P, key, title, page):
 def page_settings(n):
     P = settings()
     if n == 1:
-        txt = "⚙️ <b>Настройки · основные</b>\nНажимайте на кнопку — значение переключается по кругу."
+        txt = ("⚙️ <b>Настройки · основные</b>\nНажимайте на кнопку — значение переключается по кругу.\n"
+               "Фильтр качества отсеивает монеты с пустыми свечами, грубым шагом цены, стопом на уровне шума "
+               "и малым объёмом (мягкий → строгий).")
         tfs = [(f"{on_off(tf in P['tfs'])} {tf}", f"tf:{tf}") for tf in TF_MIN]
         rows = [[tog_btn(P, "enabled", "Скринер включён", 1)],
                 [cyc_btn(P, "direction", "Направление", 1)],
                 [cyc_btn(P, "rr", "Риск/прибыль", 1), cyc_btn(P, "top_n", "Топ монет", 1)],
+                [cyc_btn(P, "quality", "Фильтр качества монет", 1)],
                 tfs,
                 [("Стратегия ▶", "se:2")], [("⬅️ Меню", "main")]]
     elif n == 2:
@@ -1232,7 +1307,8 @@ def page_settings(n):
 def page_backtest():
     P = settings()
     txt = (f"🧪 <b>Бэктест</b>\nПрогон стратегии на реальных свечах Binance с текущими настройками "
-           f"(TF: {', '.join(P['tfs'])}, RR {lbl('rr', P['rr'])}, {lbl('direction', P['direction'])}).\n"
+           f"(TF: {', '.join(P['tfs'])}, RR {lbl('rr', P['rr'])}, {lbl('direction', P['direction'])}, "
+           f"фильтр качества: {lbl('quality', P['quality'])}).\n"
            f"Сделки считаются без пересечений по одной монете, с комиссией {FEE_PCT * 2:.2f}% за круг.")
     kb = KB([[cyc_btn(P, "bt_days", "Период, дн.", "b"), cyc_btn(P, "bt_coins", "Монет", "b")],
              [("▶️ Запустить бэктест", "bgo")], [("⬅️ Меню", "main")]])
