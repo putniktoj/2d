@@ -103,7 +103,7 @@ OPTIONS = {
     "entry_mode": ["top", "mid"],
     "sl_mode": ["short", "sweep"],
     "swing": [2, 3, 5],
-    "bt_days": [3, 7, 14],
+    "bt_days": [3, 7, 14, 30, 90, 180, 365, 1000],
     "bt_coins": [20, 40, 60, 100, 150],
 }
 TOGGLES = ["enabled", "use_ref", "windows_on", "win_london", "win_ny_am", "win_ny_pm"]
@@ -1060,7 +1060,7 @@ def backtest_symbol(sym, tf, P, since_ms, now, refcache):
     return out
 
 
-def run_backtest(P, days, coins):
+def run_backtest(P, days, coins, deadline=None):
     now = now_ms()
     since = now - days * 86400000
     load_ticks()
@@ -1077,7 +1077,12 @@ def run_backtest(P, days, coins):
                     refcache[(rs, tf, d)] = build_view(S, tf, d, P["level_mode"])
     jobs = [(s, tf) for s in syms for tf in P["tfs"]]
 
+    skipped = []
+
     def work(job):
+        if deadline and time.time() > deadline:
+            skipped.append(job)
+            return []
         try:
             return backtest_symbol(job[0], job[1], P, since, now, refcache)
         except Exception as e:
@@ -1088,10 +1093,10 @@ def run_backtest(P, days, coins):
     with ThreadPoolExecutor(8) as ex:
         for r in ex.map(work, jobs):
             trades += r
-    return trades, syms
+    return trades, syms, len(skipped), len(jobs)
 
 
-def backtest_report(trades, P, days, coins):
+def backtest_report(trades, P, days, coins, skipped=0, total=0):
     head = (f"🧪 <b>Бэктест MGD Silver Bullet</b>\n{days} дн. · топ-{coins} монет · TF {', '.join(P['tfs'])} · "
             f"RR 1:{P['rr']:g} · фильтр качества: {lbl('quality', P['quality'])} · комиссия {FEE_PCT * 2:.2f}% круг\n")
     if not trades:
@@ -1122,16 +1127,35 @@ def backtest_report(trades, P, days, coins):
     if len(rank) >= 2:
         lines.append("🏆 " + ", ".join(f"{k[:-4]} {v:+.1f}R" for k, v in rank[:3]))
         lines.append("📉 " + ", ".join(f"{k[:-4]} {v:+.1f}R" for k, v in rank[-3:]))
+    if skipped:
+        lines.append(f"⚠️ Не хватило времени: обработано {total - skipped} из {total} (монета×TF). Уменьшите период или число монет.")
     lines.append("\n<i>Исторический результат не гарантирует будущий. SL проверяется раньше TP внутри свечи (консервативно).</i>")
     return "\n".join(lines)
+
+
+RUN_DEADLINE = time.time() + 3000
+
+
+def bt_estimate(P, days, coins):
+    """Грубая оценка: число запросов к Binance и время в минутах."""
+    req, bars = 0, 0.0
+    for tf in P["tfs"]:
+        req += math.ceil(days * 1440 / TF_MIN[tf] / 1000) + 1
+        bars += days * 1440 / TF_MIN[tf]
+    req *= coins
+    work = bars * coins * (2 if P["direction"] == "both" else 1)
+    secs = max(req / 6, work / 100000)     # сеть ~6 запросов/с, расчёт ~100 тыс. баров/с
+    return req, max(1, round(secs / 60))
 
 
 def backtest_thread(chat, P, days, coins):
     BT_RUNNING.set()
     try:
-        send(f"⏳ Бэктест запущен ({days} дн., топ-{coins}). Обычно 1–4 минуты…", chat=chat)
-        trades, _ = run_backtest(P, days, coins)
-        send(backtest_report(trades, P, days, coins), KB([[("⬅️ Меню", "main")]]), chat)
+        req, mins = bt_estimate(P, days, coins)
+        send(f"⏳ Бэктест запущен ({days} дн., топ-{coins}). Около {req} запросов, примерно {mins} мин…", chat=chat)
+        deadline = min(time.time() + 3000, RUN_DEADLINE)
+        trades, _, skipped, total = run_backtest(P, days, coins, deadline)
+        send(backtest_report(trades, P, days, coins, skipped, total), KB([[("⬅️ Меню", "main")]]), chat)
         if len(trades) >= 3:
             png = make_equity_chart(trades, f"Бэктест: кривая капитала в R ({days} дн.)")
             data = {"chat_id": chat, "caption": "Кривая капитала (R)"}
@@ -1161,6 +1185,10 @@ def on_off(v):
 def lbl(key, v):
     if key in LABELS:
         return LABELS[key].get(v, str(v))
+    if key == "bt_days":
+        return "макс (до 1000)" if v == 1000 else f"{v} дн."
+    if key == "bt_coins":
+        return f"{v} монет"
     if key == "rr":
         return f"1:{v:g}"
     if key == "be_r":
@@ -1309,10 +1337,26 @@ def page_backtest():
     txt = (f"🧪 <b>Бэктест</b>\nПрогон стратегии на реальных свечах Binance с текущими настройками "
            f"(TF: {', '.join(P['tfs'])}, RR {lbl('rr', P['rr'])}, {lbl('direction', P['direction'])}, "
            f"фильтр качества: {lbl('quality', P['quality'])}).\n"
-           f"Сделки считаются без пересечений по одной монете, с комиссией {FEE_PCT * 2:.2f}% за круг.")
-    kb = KB([[cyc_btn(P, "bt_days", "Период, дн.", "b"), cyc_btn(P, "bt_coins", "Монет", "b")],
+           f"Сделки считаются без пересечений по одной монете, с комиссией {FEE_PCT * 2:.2f}% за круг.\n"
+           f"Оценка: ~{bt_estimate(P, P['bt_days'], P['bt_coins'])[0]} запросов, "
+           f"~{bt_estimate(P, P['bt_days'], P['bt_coins'])[1]} мин. История берётся с запасом до листинга монеты.")
+    kb = KB([[(f"📅 Период: {lbl('bt_days', P['bt_days'])}", "pk:bt_days")],
+             [(f"🪙 Монет: {P['bt_coins']}", "pk:bt_coins")],
              [("▶️ Запустить бэктест", "bgo")], [("⬅️ Меню", "main")]])
     return txt, kb
+
+
+PICK_TITLES = {"bt_days": "📅 Период бэктеста", "bt_coins": "🪙 Сколько монет брать (топ по объёму)"}
+
+
+def page_pick(key):
+    P = settings()
+    opts = OPTIONS[key]
+    btns = [(("✅ " if P[key] == v else "") + (lbl(key, v) if key == "bt_days" else str(v)), f"pv:{key}:{v}")
+            for v in opts]
+    rows = [btns[i:i + 3] for i in range(0, len(btns), 3)]
+    rows.append([("⬅️ Назад к бэктесту", "bt")])
+    return f"<b>{PICK_TITLES[key]}</b>\nВыберите значение:", KB(rows)
 
 
 def render_page(name):
@@ -1342,6 +1386,16 @@ def handle_callback(cb):
         return edit(cb, *page_stats(parts[1]))
     if cmd == "se":
         return edit(cb, *page_settings(int(parts[1])))
+    if cmd == "pk" and parts[1] in OPTIONS:
+        return edit(cb, *page_pick(parts[1]))
+    if cmd == "pv" and parts[1] in OPTIONS:
+        for v in OPTIONS[parts[1]]:
+            if str(v) == parts[2]:
+                with LOCK:
+                    STATE["settings"][parts[1]] = v
+                save_state()
+                break
+        return edit(cb, *page_backtest())
     if cmd == "rs":
         return edit(cb, *page_reset(parts[1]))
     if cmd == "rsy":
@@ -1470,7 +1524,9 @@ def main():
     stop = threading.Event()
     th = threading.Thread(target=tg_loop, args=(stop,), daemon=True)
     th.start()
+    global RUN_DEADLINE
     t0 = time.time()
+    RUN_DEADLINE = t0 + RUN_SECONDS + 240
     last_commit = t0
     while True:
         try:
